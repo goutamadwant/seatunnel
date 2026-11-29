@@ -80,6 +80,7 @@ import org.apache.seatunnel.engine.server.master.cleanup.PipelineCleanupRecord;
 import org.apache.seatunnel.engine.server.metrics.JobMetricsUtil;
 import org.apache.seatunnel.engine.server.resourcemanager.AbstractResourceManager;
 import org.apache.seatunnel.engine.server.resourcemanager.ResourceManager;
+import org.apache.seatunnel.engine.server.resourcemanager.SlotCapacityUnavailableException;
 import org.apache.seatunnel.engine.server.resourcemanager.allocation.strategy.SlotAllocationStrategy;
 import org.apache.seatunnel.engine.server.resourcemanager.allocation.strategy.SlotRatioStrategy;
 import org.apache.seatunnel.engine.server.resourcemanager.allocation.strategy.SystemLoadStrategy;
@@ -171,7 +172,7 @@ public class JobMaster {
 
     private final EngineConfig engineConfig;
 
-    private boolean isRunning = true;
+    private volatile boolean isRunning = true;
 
     private Map<Integer, CheckpointPlan> checkpointPlanMap;
 
@@ -513,7 +514,9 @@ public class JobMaster {
     /**
      * Apply for resources
      *
-     * @return true if apply resources successfully, otherwise false
+     * @return true if allocation succeeded, otherwise false
+     * @throws SlotCapacityUnavailableException if a pipeline allocation failed solely because slots
+     *     were unavailable and any partial allocation was released
      */
     public boolean preApplyResources(SubPlan subPlan) {
 
@@ -553,6 +556,7 @@ public class JobMaster {
 
         AtomicLong successCount = new AtomicLong(0);
         AtomicLong failedCount = new AtomicLong(0);
+        AtomicLong capacityShortageCount = new AtomicLong(0);
 
         boolean enoughResource =
                 preApplyResourceFutures.values().stream()
@@ -566,6 +570,13 @@ public class JobMaster {
                                                 failedCount.incrementAndGet();
                                                 return false;
                                             } catch (CompletionException e) {
+                                                Throwable cause = e.getCause();
+                                                if (cause
+                                                                instanceof
+                                                                SlotCapacityUnavailableException
+                                                        && cause.getSuppressed().length == 0) {
+                                                    capacityShortageCount.incrementAndGet();
+                                                }
                                                 long failed = failedCount.incrementAndGet();
                                                 LOGGER.warning(
                                                         String.format(
@@ -654,6 +665,11 @@ public class JobMaster {
                         String.format(
                                 "Pre resource application failed %s",
                                 ExceptionUtils.getMessage(e)));
+                return false;
+            }
+            if (isSubPlan && capacityShortageCount.get() == failedCount.get()) {
+                throw new SlotCapacityUnavailableException(
+                        "Not enough slots to restore " + subPlan.getPipelineFullName());
             }
         }
         return enoughResource;
@@ -995,7 +1011,7 @@ public class JobMaster {
         }
     }
 
-    public void releasePipelineResource(SubPlan subPlan) {
+    public boolean releasePipelineResource(SubPlan subPlan) {
         try {
             Map<TaskGroupLocation, SlotProfile> ownedSlotProfiles =
                     ownedSlotProfilesIMap.get(subPlan.getPipelineLocation());
@@ -1032,7 +1048,7 @@ public class JobMaster {
 
             // If no owned slots and no completed pre-apply slots, do nothing
             if (ownedSlotProfiles == null && completedFutures.isEmpty()) {
-                return;
+                return true;
             }
 
             List<SlotProfile> alreadyReleased = new ArrayList<>();
@@ -1077,11 +1093,13 @@ public class JobMaster {
                             true,
                             exception -> ExceptionUtil.isOperationNeedRetryException(exception),
                             Constant.OPERATION_RETRY_SLEEP));
+            return true;
         } catch (Exception e) {
             LOGGER.warning(
                     String.format(
                             "release the pipeline %s resource failed, with exception: %s ",
                             subPlan.getPipelineFullName(), ExceptionUtils.getMessage(e)));
+            return false;
         }
     }
 
@@ -1657,8 +1675,15 @@ public class JobMaster {
         return executorService;
     }
 
+    public boolean isInterrupted() {
+        return !isRunning;
+    }
+
     public void interrupt() {
         isRunning = false;
+        if (physicalPlan != null) {
+            physicalPlan.getPipelineList().forEach(SubPlan::cancelRestoreResourceDelay);
+        }
         jobMasterCompleteFuture.completeExceptionally(new InterruptedException());
     }
 

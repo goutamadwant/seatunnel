@@ -110,7 +110,7 @@ public class ResourceRequestHandler {
             LOGGER.fine("can't apply resource request with retry times: " + MAX_RETRY_TIMES);
             return CompletableFuture.supplyAsync(
                     () -> {
-                        throw new NoEnoughResourceException(
+                        throw new SlotCapacityUnavailableException(
                                 "can't apply resource request with retry times: "
                                         + MAX_RETRY_TIMES);
                     });

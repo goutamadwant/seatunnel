@@ -37,16 +37,22 @@ import org.apache.seatunnel.engine.server.execution.TaskExecutionState;
 import org.apache.seatunnel.engine.server.execution.TaskGroupLocation;
 import org.apache.seatunnel.engine.server.master.JobMaster;
 import org.apache.seatunnel.engine.server.resourcemanager.NoEnoughResourceException;
+import org.apache.seatunnel.engine.server.resourcemanager.SlotCapacityUnavailableException;
 import org.apache.seatunnel.engine.server.resourcemanager.resource.SlotProfile;
 
 import com.hazelcast.map.IMap;
+import lombok.AccessLevel;
 import lombok.Data;
+import lombok.Getter;
 import lombok.NonNull;
+import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -104,6 +110,13 @@ public class SubPlan {
     private AtomicInteger pipelineRestoreNum;
 
     private final Object restoreLock = new Object();
+
+    // The pending delay keeps the pipeline CREATED until a fresh allocation succeeds.
+    // The timer can replace a rejected callback without locking the pipeline.
+    @Getter(AccessLevel.NONE)
+    @Setter(AccessLevel.NONE)
+    private final AtomicReference<CompletableFuture<Boolean>> restoreResourceDelay =
+            new AtomicReference<>();
 
     private volatile PipelineStatus currPipelineStatus;
 
@@ -749,8 +762,9 @@ public class SubPlan {
         stateProcess();
     }
 
-    public void stopSubPlanStateProcess() {
+    public synchronized void stopSubPlanStateProcess() {
         isRunning = false;
+        cancelRestoreResourceDelay();
         log.info("{} state process is stop", getPipelineFullName());
     }
 
@@ -762,7 +776,9 @@ public class SubPlan {
         PipelineStatus state = getCurrPipelineStatus();
         switch (state) {
             case CREATED:
-                updatePipelineState(PipelineStatus.SCHEDULED);
+                if (restoreResourceDelay.get() == null) {
+                    updatePipelineState(PipelineStatus.SCHEDULED);
+                }
                 break;
             case SCHEDULED:
                 try {
@@ -822,6 +838,7 @@ public class SubPlan {
                 break;
             case FAILING:
             case CANCELING:
+                cancelRestoreResourceDelay();
                 coordinatorVertexList.forEach(
                         task -> {
                             task.startPhysicalVertex();
@@ -838,34 +855,20 @@ public class SubPlan {
             case CANCELED:
                 if (checkNeedRestore(state) && prepareRestorePipeline()) {
                     // Cancellation can arrive while prepareRestorePipeline waits for the retry.
-                    if (!jobMaster.isNeedRestore()) {
+                    if (shouldCancelRestore()) {
                         cancelPipeline();
                         return;
                     }
-                    jobMaster.releasePipelineResource(this);
-                    boolean preApplyResult = jobMaster.preApplyResources(this);
-                    // Check cancellation again immediately after preApplyResources returns.
-                    if (!jobMaster.isNeedRestore()) {
-                        // If resources were allocated successfully, release them before canceling.
-                        if (preApplyResult) {
-                            jobMaster.releasePipelineResource(this);
-                        }
+                    if (jobMaster.releasePipelineResource(this)) {
+                        allocateRestoreResources();
+                    } else if (shouldCancelRestore()) {
                         cancelPipeline();
-                        return;
-                    }
-                    if (!preApplyResult) {
-                        // Failed allocation leaves the previous futures unchanged; never deploy
-                        // them.
+                    } else {
                         makePipelineFailing(
-                                new NoEnoughResourceException(
-                                        "Not enough resources to restore "
-                                                + pipelineFullName
-                                                + "; required task-group slots: "
-                                                + (coordinatorVertexList.size()
-                                                        + physicalVertexList.size())));
-                        return;
+                                new IllegalStateException(
+                                        "Could not release previous slots for "
+                                                + pipelineFullName));
                     }
-                    restorePipeline();
                     return;
                 }
                 subPlanDone(state);
@@ -882,6 +885,105 @@ public class SubPlan {
                 return;
             default:
                 throw new IllegalArgumentException("Unknown Pipeline State: " + getPipelineState());
+        }
+    }
+
+    private boolean shouldCancelRestore() {
+        return cancelRequested || !jobMaster.isNeedRestore();
+    }
+
+    private void allocateRestoreResources() {
+        if (shouldCancelRestore()) {
+            cancelPipeline();
+            return;
+        }
+        boolean allocated;
+        try {
+            allocated = jobMaster.preApplyResources(this);
+        } catch (SlotCapacityUnavailableException e) {
+            if (shouldCancelRestore()) {
+                cancelPipeline();
+            } else {
+                log.info("{} waiting for slots to restore", getPipelineFullName());
+                scheduleRestoreResourceRetry(null);
+            }
+            return;
+        } catch (RuntimeException e) {
+            if (shouldCancelRestore()) {
+                cancelPipeline();
+            } else {
+                makePipelineFailing(e);
+            }
+            return;
+        }
+        // A cancellation may arrive while either a successful or failed allocation is in flight.
+        if (shouldCancelRestore()) {
+            if (allocated) {
+                jobMaster.releasePipelineResource(this);
+            }
+            cancelPipeline();
+        } else if (allocated) {
+            restorePipeline();
+        } else {
+            makePipelineFailing(
+                    new NoEnoughResourceException(
+                            "Not enough resources to restore "
+                                    + pipelineFullName
+                                    + "; required task-group slots: "
+                                    + (coordinatorVertexList.size() + physicalVertexList.size())));
+        }
+    }
+
+    private void scheduleRestoreResourceRetry(CompletableFuture<Boolean> previousDelay) {
+        CompletableFuture<Boolean> delay = new CompletableFuture<>();
+        if (!restoreResourceDelay.compareAndSet(previousDelay, delay)) {
+            return;
+        }
+        if (jobMaster.isInterrupted() || executorService.isShutdown()) {
+            restoreResourceDelay.compareAndSet(delay, null);
+            return;
+        }
+        delay.thenCompose(
+                        expired ->
+                                expired
+                                        ? CompletableFuture.runAsync(
+                                                () -> retryRestoreResources(delay), executorService)
+                                        : CompletableFuture.completedFuture(null))
+                .exceptionally(
+                        error -> {
+                            if (error.getCause() instanceof RejectedExecutionException) {
+                                if (executorService.isShutdown()) {
+                                    restoreResourceDelay.compareAndSet(delay, null);
+                                } else {
+                                    scheduleRestoreResourceRetry(delay);
+                                }
+                            } else {
+                                log.error(
+                                        "Restore resource retry failed for {}",
+                                        pipelineFullName,
+                                        error);
+                            }
+                            return null;
+                        });
+        delay.completeOnTimeout(
+                true, Math.max(1, pipelineRestoreIntervalSeconds), TimeUnit.SECONDS);
+    }
+
+    private synchronized void retryRestoreResources(CompletableFuture<Boolean> delay) {
+        if (restoreResourceDelay.compareAndSet(delay, null)
+                && isRunning
+                && !jobMaster.isInterrupted()
+                && !executorService.isShutdown()
+                && getPipelineState() == PipelineStatus.CREATED) {
+            allocateRestoreResources();
+        }
+    }
+
+    /** Drops a pending timer without taking the pipeline lock, including on master shutdown. */
+    public void cancelRestoreResourceDelay() {
+        CompletableFuture<Boolean> delay = restoreResourceDelay.getAndSet(null);
+        if (delay != null) {
+            delay.complete(false);
         }
     }
 

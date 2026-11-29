@@ -25,6 +25,7 @@ import org.apache.seatunnel.engine.server.checkpoint.CheckpointManager;
 import org.apache.seatunnel.engine.server.execution.ExecutionState;
 import org.apache.seatunnel.engine.server.execution.TaskGroupLocation;
 import org.apache.seatunnel.engine.server.master.JobMaster;
+import org.apache.seatunnel.engine.server.resourcemanager.SlotCapacityUnavailableException;
 import org.apache.seatunnel.engine.server.resourcemanager.resource.SlotProfile;
 
 import org.junit.jupiter.api.Assertions;
@@ -35,7 +36,11 @@ import com.hazelcast.map.IMap;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -204,6 +209,128 @@ class SubPlanResourceRestoreTest {
         Assertions.assertEquals(PipelineStatus.FAILED, plan.getPipelineState());
     }
 
+    @Test
+    void failedReleaseCannotEnterSlotWait() {
+        JobMaster master = Mockito.mock(JobMaster.class, Mockito.RETURNS_DEEP_STUBS);
+        SubPlan plan = failedPipeline(master);
+        Mockito.when(master.releasePipelineResource(plan)).thenReturn(false);
+
+        plan.startSubPlanStateProcess();
+
+        Assertions.assertEquals(PipelineStatus.FAILING, plan.getPipelineState());
+        Assertions.assertEquals(1, plan.getPipelineRestoreNum());
+        Mockito.verify(master, Mockito.never()).preApplyResources(plan);
+        Mockito.verify(plan, Mockito.never()).restorePipeline();
+    }
+
+    @Test
+    void slotShortagesDoNotSpendTheRemainingRestoreBudget() throws Exception {
+        JobMaster master = Mockito.mock(JobMaster.class, Mockito.RETURNS_DEEP_STUBS);
+        SubPlan plan = failedPipeline(master);
+        BlockingQueue<Runnable> retries = captureRetries(plan);
+        AtomicInteger shortages = new AtomicInteger(plan.getPipelineMaxRestoreNum() + 1);
+        Mockito.when(master.preApplyResources(plan))
+                .thenAnswer(
+                        invocation -> {
+                            if (shortages.getAndDecrement() > 0) {
+                                throw new SlotCapacityUnavailableException("fixed pool is full");
+                            }
+                            return true;
+                        });
+
+        try {
+            plan.startSubPlanStateProcess();
+            for (int shortage = 0; shortage <= plan.getPipelineMaxRestoreNum(); shortage++) {
+                Assertions.assertEquals(PipelineStatus.CREATED, plan.getPipelineState());
+                Assertions.assertEquals(1, plan.getPipelineRestoreNum());
+                Assertions.assertFalse(plan.getPipelineFuture().isDone());
+                Mockito.verify(plan, Mockito.never()).restorePipeline();
+                Runnable retry = retries.poll(5, TimeUnit.SECONDS);
+                Assertions.assertNotNull(retry);
+                retry.run();
+            }
+            Mockito.verify(plan).restorePipeline();
+            Mockito.verify(master).releasePipelineResource(plan);
+            Assertions.assertEquals(1, plan.getPipelineRestoreNum());
+        } finally {
+            plan.stopSubPlanStateProcess();
+        }
+    }
+
+    @Test
+    void queuedAllocationRetryDoesNotRunAfterCancellation() throws Exception {
+        JobMaster master = Mockito.mock(JobMaster.class, Mockito.RETURNS_DEEP_STUBS);
+        SubPlan plan = failedPipeline(master);
+        BlockingQueue<Runnable> retries = captureRetries(plan);
+        Mockito.when(master.preApplyResources(plan))
+                .thenThrow(new SlotCapacityUnavailableException("fixed pool is full"));
+
+        try {
+            plan.startSubPlanStateProcess();
+            Runnable retry = retries.poll(5, TimeUnit.SECONDS);
+            Assertions.assertNotNull(retry);
+            Mockito.when(master.isNeedRestore()).thenReturn(false);
+            plan.cancelPipeline();
+            retry.run();
+
+            Assertions.assertEquals(PipelineStatus.CANCELING, plan.getPipelineState());
+            Assertions.assertEquals(1, plan.getPipelineRestoreNum());
+            Mockito.verify(master).preApplyResources(plan);
+            Mockito.verify(plan, Mockito.never()).restorePipeline();
+        } finally {
+            plan.stopSubPlanStateProcess();
+        }
+    }
+
+    @Test
+    void rejectedRestoreRetryCanBeDispatchedAgain() throws Exception {
+        JobMaster master = Mockito.mock(JobMaster.class, Mockito.RETURNS_DEEP_STUBS);
+        SubPlan plan = failedPipeline(master);
+        BlockingQueue<Runnable> retries = new LinkedBlockingQueue<>();
+        AtomicInteger dispatches = new AtomicInteger();
+        ExecutorService executor = plan.getExecutorService();
+        Mockito.doAnswer(
+                        invocation -> {
+                            if (dispatches.incrementAndGet() == 1) {
+                                throw new RejectedExecutionException("coordinator is busy");
+                            }
+                            retries.add(invocation.getArgument(0));
+                            return null;
+                        })
+                .when(executor)
+                .execute(Mockito.any(Runnable.class));
+        Mockito.when(master.preApplyResources(plan))
+                .thenThrow(new SlotCapacityUnavailableException("fixed pool is full"))
+                .thenReturn(true);
+
+        try {
+            plan.startSubPlanStateProcess();
+            Runnable retry = retries.poll(5, TimeUnit.SECONDS);
+            Assertions.assertNotNull(retry);
+            retry.run();
+
+            Assertions.assertEquals(2, dispatches.get());
+            Assertions.assertEquals(1, plan.getPipelineRestoreNum());
+            Mockito.verify(master, Mockito.times(2)).preApplyResources(plan);
+            Mockito.verify(plan).restorePipeline();
+        } finally {
+            plan.stopSubPlanStateProcess();
+        }
+    }
+
+    private BlockingQueue<Runnable> captureRetries(SubPlan plan) {
+        BlockingQueue<Runnable> retries = new LinkedBlockingQueue<>();
+        ExecutorService executor = plan.getExecutorService();
+        Mockito.doAnswer(
+                        invocation -> {
+                            retries.add(invocation.getArgument(0));
+                            return null;
+                        })
+                .when(executor)
+                .execute(Mockito.any(Runnable.class));
+        return retries;
+    }
+
     private SubPlan failedPipeline(JobMaster master) {
         return failedPipeline(master, PipelineStatus.FAILED);
     }
@@ -250,6 +377,7 @@ class SubPlanResourceRestoreTest {
         plan.setJobMaster(master);
         plan.isRunning = true;
         Mockito.when(master.isNeedRestore()).thenReturn(true);
+        Mockito.when(master.releasePipelineResource(plan)).thenReturn(true);
         Mockito.doNothing().when(plan).restorePipeline();
         return plan;
     }

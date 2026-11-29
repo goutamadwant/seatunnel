@@ -43,6 +43,7 @@ import org.apache.seatunnel.engine.server.dag.physical.PhysicalVertex;
 import org.apache.seatunnel.engine.server.dag.physical.SubPlan;
 import org.apache.seatunnel.engine.server.execution.ExecutionState;
 import org.apache.seatunnel.engine.server.master.JobMaster;
+import org.apache.seatunnel.engine.server.resourcemanager.resource.ResourceProfile;
 import org.apache.seatunnel.engine.server.resourcemanager.resource.SlotProfile;
 
 import org.awaitility.Awaitility;
@@ -60,6 +61,7 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -1871,6 +1873,110 @@ public class SplitClusterFaultToleranceIT {
             return server.getCoordinatorService().isCoordinatorActive();
         } catch (SeaTunnelEngineException e) {
             return false;
+        }
+    }
+
+    @Test
+    void testRestoreWaitsForSlotsAfterWorkerLoss() throws Exception {
+        String cluster = "restore-waits-for-fixed-slots";
+        SeaTunnelConfig masterConfig = getSeaTunnelConfig(cluster);
+        SeaTunnelConfig workerConfig = getSeaTunnelConfig(cluster);
+        workerConfig.getEngineConfig().getSlotServiceConfig().setDynamicSlot(false);
+        workerConfig.getEngineConfig().getSlotServiceConfig().setSlotNum(4);
+
+        HazelcastInstanceImpl master =
+                SeaTunnelServerStarter.createMasterHazelcastInstance(masterConfig);
+        HazelcastInstanceImpl replacement = null;
+        HazelcastInstanceImpl original = null;
+        SeaTunnelClient client = null;
+        try {
+            // Fill the first Worker entirely so the submitted job must run on the second.
+            replacement = SeaTunnelServerStarter.createWorkerHazelcastInstance(workerConfig);
+            awaitCoordinatorActive(master, 30);
+            SeaTunnelServer server =
+                    master.node.getNodeEngine().getService(SeaTunnelServer.SERVICE_NAME);
+            var resources = server.getCoordinatorService().getResourceManager();
+            Awaitility.await()
+                    .atMost(30, TimeUnit.SECONDS)
+                    .until(() -> resources.getUnassignedSlots(null).size() == 4);
+            long blockerJobId = -1L;
+            List<SlotProfile> held =
+                    resources
+                            .applyResources(
+                                    blockerJobId,
+                                    Collections.nCopies(4, new ResourceProfile()),
+                                    null)
+                            .get(10, TimeUnit.SECONDS);
+            boolean slotsHeld = true;
+            try {
+                SeaTunnelConfig originalConfig = getSeaTunnelConfig(cluster);
+                originalConfig.getEngineConfig().getSlotServiceConfig().setDynamicSlot(false);
+                originalConfig.getEngineConfig().getSlotServiceConfig().setSlotNum(4);
+                original = SeaTunnelServerStarter.createWorkerHazelcastInstance(originalConfig);
+                Awaitility.await()
+                        .atMost(30, TimeUnit.SECONDS)
+                        .until(() -> resources.getUnassignedSlots(null).size() == 4);
+                Common.setDeployMode(DeployMode.CLIENT);
+                ClientConfig clientConfig = ConfigProvider.locateAndGetClientConfig();
+                clientConfig.setClusterName(TestUtils.getClusterName(cluster));
+                client = new SeaTunnelClient(clientConfig);
+                JobConfig jobConfig = new JobConfig();
+                jobConfig.setName(cluster);
+                var fixture = createTestResources(cluster, JobMode.STREAMING, 100, 1);
+                ClientJobProxy job =
+                        client.createExecutionContext(fixture.getRight(), jobConfig, masterConfig)
+                                .execute();
+                long jobId = job.getJobId();
+                assertAllVerticesRunning(master, jobId, 60);
+                assertWorkerSlotsOwnedByJob(original, jobId, 3);
+                SubPlan pipeline =
+                        getJobMaster(master, jobId).getPhysicalPlan().getPipelineList().get(0);
+                original.getLifecycleService().terminate();
+                Awaitility.await()
+                        .atMost(30, TimeUnit.SECONDS)
+                        .until(() -> pipeline.getPipelineRestoreNum() == 1);
+                Awaitility.await()
+                        .pollInterval(100, TimeUnit.MILLISECONDS)
+                        .during(
+                                pipeline.getPipelineMaxRestoreNum()
+                                                * pipeline.getPipelineRestoreIntervalSeconds()
+                                        + 1L,
+                                TimeUnit.SECONDS)
+                        .atMost(20, TimeUnit.SECONDS)
+                        .until(
+                                () ->
+                                        pipeline.getPipelineState() == PipelineStatus.CREATED
+                                                && pipeline.getPipelineRestoreNum() == 1
+                                                && !pipeline.getPipelineFuture().isDone());
+
+                resources.releaseResources(blockerJobId, held).get(10, TimeUnit.SECONDS);
+                slotsHeld = false;
+                assertAllVerticesRunning(master, jobId, 30);
+                assertWorkerSlotsOwnedByJob(replacement, jobId, 3);
+                Assertions.assertEquals(1, pipeline.getPipelineRestoreNum());
+                job.cancelJob();
+                Awaitility.await()
+                        .atMost(20, TimeUnit.SECONDS)
+                        .until(() -> job.getJobStatus() == JobStatus.CANCELED);
+                Awaitility.await()
+                        .atMost(20, TimeUnit.SECONDS)
+                        .until(() -> resources.getUnassignedSlots(null).size() == 4);
+            } finally {
+                if (slotsHeld) {
+                    resources.releaseResources(blockerJobId, held).get(10, TimeUnit.SECONDS);
+                }
+            }
+        } finally {
+            if (client != null) {
+                client.close();
+            }
+            if (original != null && original.getLifecycleService().isRunning()) {
+                original.shutdown();
+            }
+            if (replacement != null) {
+                replacement.shutdown();
+            }
+            master.shutdown();
         }
     }
 
