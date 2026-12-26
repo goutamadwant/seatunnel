@@ -53,7 +53,10 @@ class MemberVersionJoinTest {
 
     @AfterEach
     void shutdown() {
-        for (HazelcastInstanceImpl instance : instances) {
+        // A worker that loses the master shuts itself down, and Hazelcast can block when that
+        // meets the shutdown from here, so the master goes last.
+        for (int i = instances.size() - 1; i >= 0; i--) {
+            HazelcastInstanceImpl instance = instances.get(i);
             try {
                 if (instance.node.isRunning()) {
                     instance.shutdown();
