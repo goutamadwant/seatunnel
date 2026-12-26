@@ -29,10 +29,12 @@ import org.apache.seatunnel.e2e.common.util.JobIdGenerator;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataField;
@@ -88,9 +90,69 @@ public class PaimonSinkCDCIT extends AbstractPaimonIT implements TestResource {
                 container.executeJob("/fake_cdc_sink_paimon_case9.conf");
         Assertions.assertEquals(0, execOneResult.getExitCode());
 
+        AtomicLong firstSnapshotId = new AtomicLong();
+        given().ignoreExceptions()
+                .await()
+                .atLeast(100L, TimeUnit.MILLISECONDS)
+                .atMost(30L, TimeUnit.SECONDS)
+                .untilAsserted(
+                        () -> {
+                            FileStoreTable tableAfterFirstJob =
+                                    (FileStoreTable) getTable("seatunnel_namespace9", TARGET_TABLE);
+                            Assertions.assertEquals(
+                                    "orc",
+                                    tableAfterFirstJob
+                                            .options()
+                                            .get(CoreOptions.FILE_FORMAT.key()));
+                            Long latestId = tableAfterFirstJob.snapshotManager().latestSnapshotId();
+                            Assertions.assertNotNull(latestId);
+                            List<String> firstSnapshotFormats =
+                                    deltaFileFormats(tableAfterFirstJob, latestId);
+                            Assertions.assertFalse(firstSnapshotFormats.isEmpty());
+                            Assertions.assertTrue(
+                                    firstSnapshotFormats.stream().allMatch("orc"::equalsIgnoreCase),
+                                    "Expected orc files from table creation job, got: "
+                                            + firstSnapshotFormats);
+                            firstSnapshotId.set(latestId);
+                        });
+
         Container.ExecResult execTwoResult =
                 container.executeJob("/fake_cdc_sink_paimon_case10.conf");
         Assertions.assertEquals(0, execTwoResult.getExitCode());
+
+        AtomicLong secondSnapshotId = new AtomicLong();
+        given().ignoreExceptions()
+                .await()
+                .atLeast(100L, TimeUnit.MILLISECONDS)
+                .atMost(30L, TimeUnit.SECONDS)
+                .untilAsserted(
+                        () -> {
+                            FileStoreTable tableAfterSecondJob =
+                                    (FileStoreTable) getTable("seatunnel_namespace9", TARGET_TABLE);
+                            Assertions.assertEquals(
+                                    "orc",
+                                    tableAfterSecondJob
+                                            .options()
+                                            .get(CoreOptions.FILE_FORMAT.key()));
+                            Long latestId =
+                                    tableAfterSecondJob.snapshotManager().latestSnapshotId();
+                            Assertions.assertNotNull(latestId);
+                            Assertions.assertTrue(latestId > firstSnapshotId.get());
+                            List<String> secondSnapshotFormats =
+                                    deltaFileFormats(tableAfterSecondJob, latestId);
+                            Assertions.assertFalse(secondSnapshotFormats.isEmpty());
+                            Assertions.assertTrue(
+                                    secondSnapshotFormats.stream()
+                                            .allMatch("parquet"::equalsIgnoreCase),
+                                    "Expected parquet files from dynamic write-props overlay, got: "
+                                            + secondSnapshotFormats);
+                            secondSnapshotId.set(latestId);
+                        });
+
+        // Planned reload: rerun the same dynamic write-props job against the existing table
+        Container.ExecResult execThreeResult =
+                container.executeJob("/fake_cdc_sink_paimon_case10.conf");
+        Assertions.assertEquals(0, execThreeResult.getExitCode());
 
         given().ignoreExceptions()
                 .await()
@@ -98,6 +160,23 @@ public class PaimonSinkCDCIT extends AbstractPaimonIT implements TestResource {
                 .atMost(30L, TimeUnit.SECONDS)
                 .untilAsserted(
                         () -> {
+                            FileStoreTable tableAfterReload =
+                                    (FileStoreTable) getTable("seatunnel_namespace9", TARGET_TABLE);
+                            Assertions.assertEquals(
+                                    "orc",
+                                    tableAfterReload.options().get(CoreOptions.FILE_FORMAT.key()));
+                            Long thirdSnapshotId =
+                                    tableAfterReload.snapshotManager().latestSnapshotId();
+                            Assertions.assertNotNull(thirdSnapshotId);
+                            Assertions.assertTrue(thirdSnapshotId > secondSnapshotId.get());
+                            List<String> thirdSnapshotFormats =
+                                    deltaFileFormats(tableAfterReload, thirdSnapshotId);
+                            Assertions.assertFalse(thirdSnapshotFormats.isEmpty());
+                            Assertions.assertTrue(
+                                    thirdSnapshotFormats.stream()
+                                            .allMatch("parquet"::equalsIgnoreCase),
+                                    "Expected parquet files after reload, got: "
+                                            + thirdSnapshotFormats);
                             List<PaimonRecord> paimonRecords =
                                     loadPaimonData("seatunnel_namespace9", TARGET_TABLE);
                             Assertions.assertEquals(3, paimonRecords.size());
@@ -112,6 +191,14 @@ public class PaimonSinkCDCIT extends AbstractPaimonIT implements TestResource {
                                         }
                                     });
                         });
+    }
+
+    private static List<String> deltaFileFormats(FileStoreTable table, long snapshotId) {
+        return table.newSnapshotReader().withMode(ScanMode.DELTA).withSnapshot(snapshotId).read()
+                .dataSplits().stream()
+                .flatMap(split -> split.dataFiles().stream())
+                .map(DataFileMeta::fileFormat)
+                .collect(Collectors.toList());
     }
 
     @TestTemplate
