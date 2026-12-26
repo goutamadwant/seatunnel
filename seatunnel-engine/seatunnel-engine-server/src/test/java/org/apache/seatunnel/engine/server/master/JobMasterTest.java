@@ -25,6 +25,7 @@ import org.apache.seatunnel.common.utils.ExceptionUtils;
 import org.apache.seatunnel.common.utils.ReflectionUtils;
 import org.apache.seatunnel.engine.common.Constant;
 import org.apache.seatunnel.engine.common.config.ConfigProvider;
+import org.apache.seatunnel.engine.common.config.EngineConfig;
 import org.apache.seatunnel.engine.common.config.server.CheckpointConfig;
 import org.apache.seatunnel.engine.common.job.JobResult;
 import org.apache.seatunnel.engine.common.job.JobStatus;
@@ -365,6 +366,7 @@ public class JobMasterTest extends AbstractSeaTunnelServerTest {
                         "cdc_old_master",
                         false,
                         Collections.emptyMap(),
+                        ConfigProvider.locateAndGetSeaTunnelConfig().getEngineConfig(),
                         isolatedServer);
         PipelineLocation pipeline = new PipelineLocation(jobId, 1);
         progress.clear();
@@ -387,6 +389,7 @@ public class JobMasterTest extends AbstractSeaTunnelServerTest {
                             "cdc_new_master",
                             false,
                             Collections.emptyMap(),
+                            ConfigProvider.locateAndGetSeaTunnelConfig().getEngineConfig(),
                             isolatedServer);
             replacement.registerCdcProgressContext(pipeline);
             progress.updateReports(Collections.singletonList(cdcReaderReport(pipeline)));
@@ -599,6 +602,34 @@ public class JobMasterTest extends AbstractSeaTunnelServerTest {
     }
 
     @Test
+    void testJobCheckpointConfigPreservesClusterSchemaChangeTimeoutAndMonitorHistorySize()
+            throws Exception {
+        long jobId = instance.getFlakeIdGenerator(Constant.SEATUNNEL_ID_GENERATOR_NAME).newId();
+        EngineConfig engineConfig = ConfigProvider.locateAndGetSeaTunnelConfig().getEngineConfig();
+        engineConfig.getCheckpointConfig().setSchemaChangeCheckpointTimeout(120000L);
+        engineConfig.getCheckpointConfig().setMonitorHistorySize(96);
+
+        JobMaster jobMaster =
+                newJobMaster(
+                        jobId,
+                        "stream_fakesource_to_file.conf",
+                        "test_job_checkpoint_config_preserves_cluster_settings",
+                        false,
+                        Collections.emptyMap(),
+                        engineConfig);
+
+        jobMaster.init(System.currentTimeMillis(), false);
+
+        CheckpointConfig jobCheckpointConfig =
+                ReflectionUtils.getField(jobMaster, "jobCheckpointConfig")
+                        .map(CheckpointConfig.class::cast)
+                        .orElse(null);
+        Assertions.assertNotNull(jobCheckpointConfig);
+        Assertions.assertEquals(120000L, jobCheckpointConfig.getSchemaChangeCheckpointTimeout());
+        Assertions.assertEquals(96, jobCheckpointConfig.getMonitorHistorySize());
+    }
+
+    @Test
     void testSavepointPreconditionClassificationRequiresAllFailuresPreconditionOnly() {
         long jobId = instance.getFlakeIdGenerator(Constant.SEATUNNEL_ID_GENERATOR_NAME).newId();
         JobMaster jobMaster =
@@ -772,7 +803,13 @@ public class JobMasterTest extends AbstractSeaTunnelServerTest {
             String jobName,
             boolean restore,
             Map<String, Object> envOptions) {
-        return newJobMaster(jobId, configFile, jobName, restore, envOptions, server);
+        return newJobMaster(
+                jobId,
+                configFile,
+                jobName,
+                restore,
+                envOptions,
+                ConfigProvider.locateAndGetSeaTunnelConfig().getEngineConfig());
     }
 
     private JobMaster newJobMaster(
@@ -781,6 +818,17 @@ public class JobMasterTest extends AbstractSeaTunnelServerTest {
             String jobName,
             boolean restore,
             Map<String, Object> envOptions,
+            EngineConfig engineConfig) {
+        return newJobMaster(jobId, configFile, jobName, restore, envOptions, engineConfig, server);
+    }
+
+    private JobMaster newJobMaster(
+            long jobId,
+            String configFile,
+            String jobName,
+            boolean restore,
+            Map<String, Object> envOptions,
+            EngineConfig engineConfig,
             SeaTunnelServer progressServer) {
         runningJobInfoIMap = nodeEngine.getHazelcastInstance().getMap("runningJobInfo");
         runningJobStateIMap = nodeEngine.getHazelcastInstance().getMap("runningJobState");
@@ -811,7 +859,7 @@ public class JobMasterTest extends AbstractSeaTunnelServerTest {
                 runningJobStateTimestampsIMap,
                 ownedSlotProfilesIMap,
                 runningJobInfoIMap,
-                ConfigProvider.locateAndGetSeaTunnelConfig().getEngineConfig(),
+                engineConfig,
                 progressServer);
     }
 
